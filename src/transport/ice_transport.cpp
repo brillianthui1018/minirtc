@@ -448,6 +448,17 @@ void IceTransport::OnIceStateChange(NiceAgent* agent, guint stream_id,
 
     on_ice_status_change_(nice_component_state_to_string(state),
                           remote_user_id_);
+    if (!direct_policy_.enabled() && enable_srtp_ &&
+        state == NICE_COMPONENT_STATE_CONNECTED && ice_transport_controller_ &&
+        ice_transport_controller_->IsSrtpActive() &&
+        !secure_ready_reported_.exchange(true)) {
+      if (component_state_tracker_.MarkUsable() ==
+          IcePathAvailabilityChange::BecameAvailable) {
+        ice_io_statistics_->Start();
+        ice_transport_controller_->UpdateNetworkAvaliablity(true);
+      }
+      on_ice_status_change_("secure_ready", remote_user_id_);
+    }
   }
 }
 
@@ -635,6 +646,21 @@ void IceTransport::OnDtlsHandshakeDone(gpointer user_ptr) {
                                 : MiniRtcDirectSrtpInstallFailed);
           on_ice_status_change_("failed", remote_user_id_);
         } else if (!secure_ready_reported_.exchange(true)) {
+          on_ice_status_change_("secure_ready", remote_user_id_);
+        }
+      } else if (ice_transport_controller_->IsSrtpActive()) {
+        // In managed mode, DTLS + SRTP completion on a CONNECTED pair means
+        // the nominated media/data path is already authenticated and usable;
+        // do not block session startup on unrelated background ICE checks.
+        const NiceComponentState current_state = state_.load();
+        if ((current_state == NICE_COMPONENT_STATE_CONNECTED ||
+             current_state == NICE_COMPONENT_STATE_READY) &&
+            !secure_ready_reported_.exchange(true)) {
+          if (component_state_tracker_.MarkUsable() ==
+              IcePathAvailabilityChange::BecameAvailable) {
+            ice_io_statistics_->Start();
+            ice_transport_controller_->UpdateNetworkAvaliablity(true);
+          }
           on_ice_status_change_("secure_ready", remote_user_id_);
         }
       }

@@ -2,6 +2,12 @@
 
 #include <glib.h>
 
+#ifdef __linux__
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <charconv>
@@ -48,29 +54,94 @@ std::optional<UdpPortRange> ParseUdpPortRange(std::string_view text) {
   return ports;
 }
 
+#ifdef __linux__
+bool IsExcludedVirtualInterfaceName(std::string_view ifname) {
+  static constexpr std::string_view kExcludedPrefixes[] = {
+      "docker", "br-", "veth", "virbr", "vnet", "utun", "tun",
+      "tap",    "wg",  "tailscale", "zerotier", "Meta", "mihomo", "clash"};
+  for (std::string_view prefix : kExcludedPrefixes) {
+    if (ifname.size() >= prefix.size() &&
+        ifname.substr(0, prefix.size()) == prefix) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsBenchmarkOrTunIpv4(const NiceAddress& address) {
+  if (nice_address_ip_version(&address) != 4) return false;
+  const uint32_t ip = ntohl(address.s.ip4.sin_addr.s_addr);
+  // 198.18.0.0/15 (RFC 2544), commonly used by Clash/Mihomo TUN & fake-ip.
+  return (ip & 0xFFFE0000U) == 0xC6120000U;
+}
+
+std::vector<std::string> GetVirtualInterfaceIps() {
+  std::vector<std::string> result;
+  struct ifaddrs* ifaddr = nullptr;
+  if (getifaddrs(&ifaddr) != 0 || !ifaddr) return result;
+  for (struct ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || !ifa->ifa_name) continue;
+    const int family = ifa->ifa_addr->sa_family;
+    if (family != AF_INET && family != AF_INET6) continue;
+    if (!IsExcludedVirtualInterfaceName(ifa->ifa_name)) continue;
+    char buf[INET6_ADDRSTRLEN]{};
+    const void* src = family == AF_INET
+                          ? static_cast<const void*>(
+                                &reinterpret_cast<const struct sockaddr_in*>(
+                                     ifa->ifa_addr)
+                                     ->sin_addr)
+                          : static_cast<const void*>(
+                                &reinterpret_cast<const struct sockaddr_in6*>(
+                                     ifa->ifa_addr)
+                                     ->sin6_addr);
+    if (inet_ntop(family, src, buf, sizeof(buf))) {
+      result.emplace_back(buf);
+    }
+  }
+  freeifaddrs(ifaddr);
+  return result;
+}
+#endif
+
 void PreferUnscopedLocalAddresses(NiceAgent* agent) {
   // Signaled candidates do not identify the peer's local interface/zone.
   // Link-local pairs can pass initial checks but lose the reverse data or
   // consent path on multi-interface hosts. Keep scoped IPv6 in direct_policy;
   // ordinary signaling uses IPv4/global/ULA addresses when they are available.
+  // Also exclude local virtual/Docker/TUN interfaces that stall peer ICE checks.
   GList* interfaces = nice_interfaces_get_local_ips(FALSE);
+#ifdef __linux__
+  const auto virtual_ips = GetVirtualInterfaceIps();
+#endif
   std::vector<NiceAddress> addresses;
   size_t link_local_count = 0;
+  size_t virtual_count = 0;
   for (GList* item = interfaces; item; item = item->next) {
+    const char* ip_str = static_cast<const char*>(item->data);
     NiceAddress address{};
-    if (!nice_address_set_from_string(&address, static_cast<const char*>(item->data))) continue;
+    if (!ip_str || !nice_address_set_from_string(&address, ip_str)) continue;
     if (nice_address_ip_version(&address) == 6 && nice_address_is_linklocal(&address)) {
       ++link_local_count;
-    } else {
-      addresses.push_back(address);
+      continue;
     }
+#ifdef __linux__
+    if (IsBenchmarkOrTunIpv4(address) ||
+        std::find(virtual_ips.begin(), virtual_ips.end(), ip_str) !=
+            virtual_ips.end()) {
+      ++virtual_count;
+      continue;
+    }
+#endif
+    addresses.push_back(address);
   }
   g_list_free_full(interfaces, g_free);
-  // Preserve the existing gather behavior on link-local-only networks.
-  if (!link_local_count || addresses.empty()) return;
+  // Preserve the existing gather behavior when filtering would leave nothing.
+  if ((!link_local_count && !virtual_count) || addresses.empty()) return;
   for (auto& address : addresses) nice_agent_add_local_address(agent, &address);
-  LOG_INFO("ICE local address policy: excluded {} IPv6 link-local addresses; retained {} addresses",
-           link_local_count, addresses.size());
+  LOG_INFO(
+      "ICE local address policy: excluded {} IPv6 link-local and {} virtual/TUN "
+      "addresses; retained {} addresses",
+      link_local_count, virtual_count, addresses.size());
 }
 
 bool AddTurnRelay(NiceAgent* agent, guint stream_id, const std::string& address,

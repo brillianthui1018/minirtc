@@ -49,6 +49,11 @@ class IceComponentStateTracker {
     return IcePathAvailabilityChange::Unchanged;
   }
 
+  IcePathAvailabilityChange MarkUsable() noexcept {
+    return usable_.exchange(true) ? IcePathAvailabilityChange::Unchanged
+                                  : IcePathAvailabilityChange::BecameAvailable;
+  }
+
   bool IsUsable() const noexcept { return usable_.load(); }
 
  private:

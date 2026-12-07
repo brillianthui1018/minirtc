@@ -63,12 +63,13 @@ int MiniRtcConnection::Init() {
       // b_force_i_frame_ = true;
       LOG_INFO("Ice connected");
     } else if ("ready" == ice_status || "secure_ready" == ice_status) {
-      is_ice_transport_ready_ = true;
       b_force_i_frame_ = true;
-      LOG_INFO("Ice ready");
-      callbacks_.on_connection_status(MiniRtcConnectionStatus::MiniRtcConnectionConnected,
-                                      user_id.data(), user_id.size(),
-                                      callbacks_.user_data);
+      if (!is_ice_transport_ready_.exchange(true)) {
+        LOG_INFO("Ice ready");
+        callbacks_.on_connection_status(MiniRtcConnectionStatus::MiniRtcConnectionConnected,
+                                        user_id.data(), user_id.size(),
+                                        callbacks_.user_data);
+      }
     } else if ("closed" == ice_status) {
       is_ice_transport_ready_ = false;
       LOG_INFO("Ice closed");
